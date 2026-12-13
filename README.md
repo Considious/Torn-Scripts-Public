@@ -19,6 +19,8 @@ The script keeps a small browser-side queue independent of native storage. It re
 
 [Testing method and limitations](METHODOLOGY.md)
 
-### Updating to 1.0.1
+### Updating to 1.0.2
 
 Update your existing Test Lab script in Torn PDA. New cleanups can resume after page changes between completed operations. If version 1.0.0 already lost the record of an unfinished cleanup, the update leaves testing paused on that installation. Diagnostic reporting continues.
+
+Version 1.0.2 can check whether a final cleanup delete from 1.0.1 took effect after a page change. Keep Torn open and online for a few minutes after updating. If the temporary record is gone and PDA confirms zero usage, the separate single-record experiment can proceed. A quota warning may appear. If the result is uncertain, testing stays paused. Never clear shared storage to resume testing.

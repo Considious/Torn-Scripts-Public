@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SLINK PDA Test Lab
 // @namespace    Considious/SLINK-PDA-Test-Lab
-// @version      1.0.1
+// @version      1.0.2
 // @description  Opt-in native storage stress tests and automatic sanitized reporting. Allow a few minutes on first use.
 // @match        https://www.torn.com/*
 // @run-at       document-start
@@ -23,7 +23,7 @@ const clamp=(v,lo,hi,d)=>Number.isSafeInteger(v)?Math.min(hi,Math.max(lo,v)):d;
 const version=v=>typeof v==='string'&&/^\d{1,4}(?:\.\d{1,5}){0,3}$/.test(v)?v:undefined;
 const session=(()=>{try{return sessionStorage[prefix]??=uuid();}catch{return uuid();}})();
 const ua=navigator.userAgent;
-const env={session,doc,version:'1.0.1',os:/Android/i.test(ua)?'android':/iPhone|iPad/.test(ua)?'ios':'other',
+const env={session,doc,version:'1.0.2',os:/Android/i.test(ua)?'android':/iPhone|iPad/.test(ua)?'ios':'other',
  pda:version(ua.match(/TornPDA[ /]([\d.]+)/i)?.[1]),webview:version(ua.match(/(?:Chrome|AppleWebKit)\/([\d.]+)/)?.[1])};
 const stages=['sequential','parallel','batch','churn','sizes'];
 function options(c={}){
@@ -38,22 +38,36 @@ function options(c={}){
 }
 let cfg=options(), stage='startup',tab=true,ready=0,seq=0,outstanding=0,interrupted=false;
 let confirmed=0,active=false,events=[],urgent=false,manual=null,dropped=0,stats,expiry=0,auth;
-const foreground=()=>tab&&!document.hidden;
+const entered=mono(),pendingOps=new Map();
+let suspended=false;
+const foreground=()=>tab&&!document.hidden&&!suspended;
+function discardIndex(list){
+ // Prefer repetitive samples and successes to evidence of faults.
+ const success=list.findIndex(e=>e.operation&&e.result==='ok'&&e.stage!=='recovery');
+ if(success>=0)return success;
+ const routine=list.findIndex(e=>['lock','tab','visible','hidden','navigation'].includes(e.op)&&e.result==='ok');
+ if(routine>=0)return routine;
+ return Math.max(0,list.findIndex(e=>['ok','acquired','waiting'].includes(e.result)&&e.op!=='summary'));
+}
 function log(op,result,data={}){
  const e={time:now(),doc,stage,op,result,activity:active?'active':'quiet',source:'lab',...data};
  if(events.length>=480){
-  const i=events.findIndex(x=>x.result==='ok'&&x.operation);
+  const i=discardIndex(events);
   events.splice(Math.max(0,i),1);dropped++;
  }
  events.push(e);
 }
+let lastFlags;
 function observe(op='capability'){
  const bits=[!!native,typeof native?.get==='function',typeof native?.set==='function',!!globalThis.PDA_storage,
  typeof window.__pdaStorageFactory==='function',!!window.__PDA_platformReadyPromise,
  typeof window.flutter_inappwebview?.callHandler==='function',typeof window.PDA_httpPost==='function',
  document.readyState!=='loading',document.readyState==='complete',!document.hidden,tab,self===top,ready===1,ready===2];
+ const flags=bits.reduce((v,b,i)=>v+(b?2**i:0),0);
+ if(op==='capability'&&flags===lastFlags)return;
+ lastFlags=flags;
  log(op,!native?'missing':!bits[1]||!bits[2]?'incomplete':bits[5]&&!ready?'waiting':'ok',
-  {flags:bits.reduce((v,b,i)=>v+(b?2**i:0),0)});
+  {flags,elapsed:Math.round(mono()-entered),pending:pendingOps.size});
 }
 observe();
 log('navigation','ok',{flags:['navigate','reload','back_forward','prerender'].indexOf(performance.getEntriesByType?.('navigation')?.[0]?.type)+1});
@@ -72,11 +86,16 @@ function watch(){
 addEventListener('flutterInAppWebViewPlatformReady',watch);
 for(const name of ['pagehide','pageshow','freeze','resume','visibilitychange','tornpda:tabState']){
  (['freeze','resume','visibilitychange'].includes(name)?document:window).addEventListener(name,e=>{
+  if(name==='pagehide'||name==='freeze')suspended=true;
+  if(name==='pageshow'||name==='resume')suspended=false;
   if(name==='tornpda:tabState')tab=e.detail?.isActiveTab!==false&&e.detail?.isWebViewVisible!==false;
   if(active&&(!foreground()||name==='pagehide'||name==='freeze')){interrupted=true;urgent=true;}
   observe(name==='visibilitychange'?(document.hidden?'hidden':'visible'):name.includes(':')?'tab':name);
   if(name==='pagehide'||name==='freeze'){
-   if(outstanding)log('failure','interrupted',{outstanding});
+   for(const [operation,info] of pendingOps){
+    log(info.method,'interrupted',{operation,stage:info.stage,dispatch:info.dispatch,outstanding:pendingOps.size});
+   }
+   if(pendingOps.size)log('failure','interrupted',{outstanding:pendingOps.size});
    persist();
   }
  });
@@ -116,9 +135,10 @@ async function op(method,args=[],expected,extra={}){
  info.dispatch=now();info.outstanding=++outstanding;group.peak=Math.max(group.peak,outstanding);
  let result='ok',value;
  try{
+  pendingOps.set(operation,{method,stage:origin,dispatch:info.dispatch});
   const request=Promise.resolve(native[method](...args));
   flight.add(request);
-  const done=()=>flight.delete(request);request.then(done,done);
+  const done=()=>{flight.delete(request);pendingOps.delete(operation);};request.then(done,done);
   value=await deadline(request,cfg.deadline,r=>{
    log(method,r,{operation,stage:origin,ms:mono()-t});urgent=true;
    if(!flight.size)settled=true;
@@ -143,6 +163,7 @@ async function op(method,args=[],expected,extra={}){
   if(result==='timeout')settled=false;
   group.failed++;throw result;
  }finally{
+  if(result!=='timeout')pendingOps.delete(operation);
   outstanding--;info.end=now();info.ms=mono()-t;group.times.push(info.ms);
   log(method,result,info);
  }
@@ -225,11 +246,20 @@ async function capacity(){
  await op('usage');await get(60,'sentinel');
  if(count>1)for(let i=0;i<records;i++)await get(i,chunk(i));
 }
+const validKeys=list=>Array.isArray(list)&&list.length<=61&&
+ list.every(k=>typeof k==='string'&&/^lab1\.(?:[0-9]|[1-5][0-9]|60)$/.test(k));
+const validId=v=>typeof v==='string'&&/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(v);
+function probeKey(j){
+ if(j.probe===undefined)return key(59); // 1.0.1 checkpoint
+ if(!validId(j.probe))throw 'invalid';
+ return key('probe.'+j.probe);
+}
 async function cleanup(j){
  stage='cleanup';resetStats();until=mono()+60000;
  const list=j.keys;
- if(!Array.isArray(list)||list.length>61||
-    !list.every(k=>typeof k==='string'&&/^lab1\.(?:[0-9]|[1-5][0-9]|60)$/.test(k)))throw 'invalid';
+ if(!validKeys(list))throw 'invalid';
+ if(j.step===undefined)j.probe=uuid();
+ const probe=probeKey(j);
  // Step numbers stay stable across documents. Keep the original usage sample
  // even if the app pauses immediately after the last deletion.
  const steps=[
@@ -239,7 +269,8 @@ async function cleanup(j){
    const after=await op('usage');
    if(j.before>0&&list.length&&after.used>=j.before)throw 'integrity';
   },
-  ()=>put(59,'ok'),()=>get(59,'ok'),()=>remove(59),()=>get(59,null),()=>op('usage')
+  ()=>op('set',[probe,'ok']),()=>op('get',[probe,null],'ok'),()=>op('delete',[probe]),
+  ()=>op('get',[probe,null],null),()=>op('usage')
  ];
  j.step??=0;
  if(!Number.isInteger(j.step)||j.step<0||j.step>steps.length)throw 'invalid';
@@ -248,8 +279,10 @@ async function cleanup(j){
   if(j.step>=list.length+2)stage='recovery';
   // The scheduler lock covers the transition. Persist intent before dispatch,
   // then commit the next step only after this operation has succeeded.
-  save('journal',{...j,owner:doc,uncertain:true});
-  await steps[j.step]();
+  const intent=uuid();
+  save('journal',{...j,owner:doc,intent,uncertain:true});
+  try{await steps[j.step]();}
+  finally{if(read('journal')?.intent!==intent)throw 'stale';}
   j.step++;
   save('journal',j);
  }
@@ -258,14 +291,20 @@ async function cleanup(j){
 function persist(){
  if(!events.length)return;
  try{
-  const history=read('history',[]).concat(events);
-  if(dropped)history.push({time:now(),doc,stage,op:'summary',result:'budget',dropped});
-  let length=history.reduce((s,e)=>s+JSON.stringify(e).length+1,0),lost=0;
-  while(history.length>600||length>200000||history[0]?.time<now()-86400000){
-   const i=history[0]?.time<now()-86400000?0:history.findIndex(e=>e.operation&&e.result==='ok');
-   const [e]=history.splice(Math.max(i,0),1);length-=JSON.stringify(e).length+1;lost++;
+  const history=[];
+  let lost=dropped;
+  for(const e of read('history',[]).concat(events)){
+   if(e.time<now()-86400000)continue;
+   if(e.op==='summary'&&e.result==='budget'&&e.dropped){lost+=e.dropped;continue;}
+   history.push(e);
   }
-  if(lost)history.push({time:now(),doc,stage,op:'summary',result:'budget',dropped:lost});
+  let length=history.reduce((s,e)=>s+JSON.stringify(e).length+1,0);
+  while(history.length>599||length>199700){
+   const [e]=history.splice(discardIndex(history),1);
+   length-=JSON.stringify(e).length+1;lost++;
+  }
+  if(lost)history.push({time:now(),doc,stage,op:'summary',result:'budget',dropped:Math.min(lost,Number.MAX_SAFE_INTEGER)});
+  if(length>155000||history.length>470)urgent=true;
   save('history',history);events=[];dropped=0;
  }catch{/* Preserve the bounded in-memory ring if browser storage is full. */}
 }
@@ -303,7 +342,11 @@ addEventListener('slink:lab:startup:1',e=>{
  e.preventDefault();
  if(now()-lastStartup<30000)return;
  lastStartup=now();
- log('failure','failed',{source:'slink',slink:version(e.detail?.version),flags:clamp(e.detail?.flags,0,255,0)});
+ const d=e.detail;
+ const fields={source:'slink',slink:version(d?.version),flags:clamp(d?.flags,0,255,0)};
+ for(const k of ['wait','pending','elapsed','status','retry'])fields[k]=clamp(d?.[k],0,86400000,0);
+ log('failure','failed',fields);
+ observe('probe');
  urgent=true;
 });
 addEventListener('slink:lab:report:1',e=>{
@@ -364,20 +407,49 @@ async function cycle(name,big){
  save('next',now()+(big?15000:failed?cfg.cooldown:cfg.interval));
  stage='idle';
 }
+function finishCleanup(j){
+ // A recovered aggregate must not wait behind the ordinary rotation.
+ if(j.stage==='aggregate')save('singleAfter',now()+15000);
+ save('journal',null);
+}
+async function reconcile(j){
+ // Only the last delete and its two read-only verification steps are
+ // eligible. Earlier steps cannot establish that a mutation took effect.
+ if(!validKeys(j.keys)||!validId(j.owner)||!Number.isInteger(j.step)||
+    ![4,5,6].includes(j.step-j.keys.length)||!Number.isSafeInteger(j.before)||
+    j.before<0||typeof native.getMany!=='function'||!cfg.enabled||now()>=expiry||
+    (j.checks||0)>=3||now()<(j.checkAfter||0))return;
+ const probe=probeKey(j),attempt=uuid();
+ save('journal',{...j,attempt,checks:(j.checks||0)+1,checkAfter:now()+cfg.cooldown});
+ active=true;interrupted=false;stage='recovery';resetStats();until=mono()+60000;
+ try{
+  const values=await op('getMany',[[probe]]);
+  if(!values||!Object.hasOwn(values,probe)||values[probe]!==null)throw 'blocked';
+  if((await op('usage')).used!==0)throw 'blocked';
+  const current=read('journal');
+  if(current?.attempt!==attempt||current.owner!==j.owner||current.step!==j.step)return;
+  log('probe','ok',{peer:j.owner,check:'verified',seq:j.step});
+  summarize();finishCleanup(j);
+ }catch(e){
+  log('probe',e==='timeout'?'timeout':'blocked',{peer:j.owner,seq:j.step});
+ }finally{urgent=true;active=false;stage='idle';persist();}
+}
 async function recover(j){
  if(j.halted||now()<(j.retryAt||0))return;
+ if(j.ack!==true||!foreground()||!native||!navigator.locks||!window.flutter_inappwebview?.callHandler||
+    !['get','set','delete','usage'].every(m=>typeof native[m]==='function')||
+    (window.__PDA_platformReadyPromise&&ready!==1)||flight.size)return;
  if(j.uncertain){
-  // Neither elapsed time nor a new page proves settlement. Only the
-  // dispatching document can observe a late native completion.
-  if(j.owner!==doc||!settled||flight.size||!Array.isArray(j.keys))return;
+  if(j.owner!==doc)return reconcile(j);
+  if(!settled||!Array.isArray(j.keys))return;
   j.uncertain=false;delete j.notified;save('journal',j);
  }
- if(!j.ack||!foreground()||!native||!navigator.locks||!window.flutter_inappwebview?.callHandler||!['get','set','delete','usage'].every(m=>typeof native[m]==='function'))return;
  active=true;interrupted=false;
  j.owner=doc;
  try{
-  await cleanup(j);save('journal',null);
+  await cleanup(j);finishCleanup(j);
  }catch(e){
+  if(e==='stale')return;
   j.uncertain=!settled||flight.size>0;
   if(e!=='interrupted'){
    j.retries=(j.retries||0)+1;
@@ -441,7 +513,10 @@ async function run(){
   if(!reported&&mono()-baseline>=10000){observe();urgent=true;reported=true;}
   return;
  }
- if(mono()-baseline<15000||now()<read('next',0)||now()<read('pause',0))return;
+ if(mono()-baseline<15000||now()<read('pause',0))return;
+ const singleAfter=read('singleAfter');
+ const readySingle=cfg.capacity&&read('aggregate',0)>=cfg.epoch&&read('single',0)<cfg.epoch&&singleAfter;
+ if(now()<(readySingle||read('next',0)))return;
  if(cfg.capacity&&cfg.footprint>=13107200){
   const big=['aggregate','single',...(cfg.staircase?['staircase']:[])].find(s=>read(s,0)<cfg.epoch);
   if(big){
@@ -451,6 +526,7 @@ async function run(){
     }
     return;
    }
+   if(big==='single')save('singleAfter',null);
    await cycle(big==='staircase'?'sizes':big,true);return;
   }
  }
