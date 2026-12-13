@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SLINK PDA Test Lab
 // @namespace    Considious/SLINK-PDA-Test-Lab
-// @version      1.0.0
+// @version      1.0.1
 // @description  Opt-in native storage stress tests and automatic sanitized reporting. Allow a few minutes on first use.
 // @match        https://www.torn.com/*
 // @run-at       document-start
@@ -23,7 +23,7 @@ const clamp=(v,lo,hi,d)=>Number.isSafeInteger(v)?Math.min(hi,Math.max(lo,v)):d;
 const version=v=>typeof v==='string'&&/^\d{1,4}(?:\.\d{1,5}){0,3}$/.test(v)?v:undefined;
 const session=(()=>{try{return sessionStorage[prefix]??=uuid();}catch{return uuid();}})();
 const ua=navigator.userAgent;
-const env={session,doc,version:'1.0.0',os:/Android/i.test(ua)?'android':/iPhone|iPad/.test(ua)?'ios':'other',
+const env={session,doc,version:'1.0.1',os:/Android/i.test(ua)?'android':/iPhone|iPad/.test(ua)?'ios':'other',
  pda:version(ua.match(/TornPDA[ /]([\d.]+)/i)?.[1]),webview:version(ua.match(/(?:Chrome|AppleWebKit)\/([\d.]+)/)?.[1])};
 const stages=['sequential','parallel','batch','churn','sizes'];
 function options(c={}){
@@ -225,18 +225,35 @@ async function capacity(){
  await op('usage');await get(60,'sentinel');
  if(count>1)for(let i=0;i<records;i++)await get(i,chunk(i));
 }
-async function cleanup(list){
+async function cleanup(j){
  stage='cleanup';resetStats();until=mono()+60000;
- const before=await op('usage');
- for(const name of list){
-  if(!/^lab1\.(?:[0-9]|[1-5][0-9]|60)$/.test(name))throw 'invalid';
-  await op('delete',[name]);
+ const list=j.keys;
+ if(!Array.isArray(list)||list.length>61||
+    !list.every(k=>typeof k==='string'&&/^lab1\.(?:[0-9]|[1-5][0-9]|60)$/.test(k)))throw 'invalid';
+ // Step numbers stay stable across documents. Keep the original usage sample
+ // even if the app pauses immediately after the last deletion.
+ const steps=[
+  async()=>{j.before=(await op('usage')).used;},
+  ...list.map(name=>()=>op('delete',[name])),
+  async()=>{
+   const after=await op('usage');
+   if(j.before>0&&list.length&&after.used>=j.before)throw 'integrity';
+  },
+  ()=>put(59,'ok'),()=>get(59,'ok'),()=>remove(59),()=>get(59,null),()=>op('usage')
+ ];
+ j.step??=0;
+ if(!Number.isInteger(j.step)||j.step<0||j.step>steps.length)throw 'invalid';
+ while(j.step<steps.length){
+  if(!foreground()||interrupted)throw 'interrupted';
+  if(j.step>=list.length+2)stage='recovery';
+  // The scheduler lock covers the transition. Persist intent before dispatch,
+  // then commit the next step only after this operation has succeeded.
+  save('journal',{...j,owner:doc,uncertain:true});
+  await steps[j.step]();
+  j.step++;
+  save('journal',j);
  }
- const after=await op('usage');
- if(before.used>0&&list.length&&after.used>=before.used)throw 'integrity';
- stage='recovery';
- await put(59,'ok');await get(59,'ok');await remove(59);await get(59,null);
- await op('usage');summarize();
+ summarize();
 }
 function persist(){
  if(!events.length)return;
@@ -348,17 +365,27 @@ async function cycle(name,big){
  stage='idle';
 }
 async function recover(j){
+ if(j.halted||now()<(j.retryAt||0))return;
  if(j.uncertain){
-  if(j.owner!==doc||!settled||flight.size||!j.keys)return;
-  j.uncertain=false;save('journal',j);
+  // Neither elapsed time nor a new page proves settlement. Only the
+  // dispatching document can observe a late native completion.
+  if(j.owner!==doc||!settled||flight.size||!Array.isArray(j.keys))return;
+  j.uncertain=false;delete j.notified;save('journal',j);
  }
  if(!j.ack||!foreground()||!native||!navigator.locks||!window.flutter_inappwebview?.callHandler||!['get','set','delete','usage'].every(m=>typeof native[m]==='function'))return;
  active=true;interrupted=false;
- save('journal',{owner:doc,uncertain:true});
+ j.owner=doc;
  try{
-  await cleanup(j.keys);save('journal',null);
+  await cleanup(j);save('journal',null);
  }catch(e){
-  log('failure',e==='timeout'?'timeout':'failed');urgent=true;
+  j.uncertain=!settled||flight.size>0;
+  if(e!=='interrupted'){
+   j.retries=(j.retries||0)+1;
+   j.retryAt=now()+cfg.cooldown;
+   j.halted=j.retries>=3||!['timeout','rejected','slow','missing','incomplete','budget'].includes(e);
+  }
+  save('journal',j);
+  log('failure',e==='timeout'||e==='interrupted'?e:'failed');urgent=true;
  }finally{active=false;stage='idle';persist();}
 }
 let busy=false,baseline=mono(),reported=false;
@@ -387,7 +414,14 @@ async function run(){
  const cached=read('config');
  if(cached&&cached.expiry>expiry){expiry=cached.expiry;cfg=options(cached.value);}
  const pending=read('pending');
- if(read('journal')?.uncertain&&!reported){log('failure','blocked');reported=true;urgent=true;}
+ const fence=read('journal');
+ if((fence?.uncertain||fence?.halted)&&!reported){
+  reported=true;
+  if(!fence.notified){
+   log('failure','blocked');urgent=true;
+   save('journal',{...fence,notified:true});
+  }
+ }
  if(pending&&now()-pending.end>86400000&&!read('journal')?.batch){save('pending',null);return;}
  const last=read('upload',0);
  if(!last)save('upload',now());

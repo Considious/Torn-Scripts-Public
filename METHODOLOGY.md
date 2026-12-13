@@ -1,6 +1,6 @@
 # Phase 1 test protocol
 
-Script 1.0.0 targets the lexical PDA_storage binding. Reference code reviewed at Torn PDA 4a312331 (userscript_model.dart, remote_snippets.dart, storage and tab-state documentation) and SLINK launcher 0.4.311. No private factory calls, whole-store reads, quota requests or SLINK storage wrappers. Baseline means no artificial native storage operations. Timing includes bridge overhead and does not prove SQLite serialization or physical file shrinkage.
+Script 1.0.1 targets the lexical PDA_storage binding. Reference code reviewed at Torn PDA 4a312331 (userscript_model.dart, remote_snippets.dart, storage and tab-state documentation) and SLINK launcher 0.4.311. No private factory calls, whole-store reads, quota requests or SLINK storage wrappers. Baseline means no artificial native storage operations. Timing includes bridge overhead and does not prove SQLite serialization or physical file shrinkage.
 
 - After about 15 seconds of foreground observation, the first authorized aggregate trial writes up to 48 × 256 KiB with readback and usage sampling. It stops at the first rejection, checks a sentinel and previously stored records where safe, then uploads. Cleanup deletes only tracked lab keys, compares usage and runs a small write/read/delete probe. A separate single-record trial follows. A later optional campaign can test 1, 2, 4 and 8 MiB overwrites. Test values are synthetic ASCII. Byte metrics count serialized key/value objects for writes and serialized results for reads. PDA usage is measured independently.
 - Default per-operation deadline is 15 seconds with a hard 30-second ceiling. Large stages stop dispatching after 120 seconds and routine stages after 45 seconds or 440 operations. Requests already dispatched are tracked through settlement. A timeout does not cancel work. A durable browser marker precedes dispatch. An unknown outcome after WebView loss blocks new trials and cleanup. A user may need support if that state persists.
@@ -12,3 +12,9 @@ Script 1.0.0 targets the lexical PDA_storage binding. Reference code reviewed at
 ## Validation
 
 Run `node --test tests/lab.test.mjs` on Node 24. These simulations cover both quota outcomes, concurrency, acknowledgment, retries, lifecycle interruption, configuration and non-cancellable requests. On physical Android and iOS devices, separately verify the default quota, any previously expanded quota, offline recovery, backgrounding, tab overlap, late settlement and restart. Do not force-close during a real write on a daily-use device. No physical results are claimed.
+
+## Interrupted cleanup in 1.0.1
+
+Each cleanup operation records its intent before dispatch and saves the next step after success. A foreground document can resume from that step with the original keys, upload acknowledgment and usage baseline intact. An interruption between operations consumes no retry. Transient failures have a cooldown and stop after three failed attempts. A late result can release a timeout only when the originating document observes settlement. One unresolved journal triggers one urgent blocked notification across page loads.
+
+Version 1.0.0 could discard all progress before the first cleanup operation. If only an owner and an uncertainty flag survive, there is no evidence that the previous native operation finished. Updating preserves that safety stop. Do not erase the marker or clear shared PDA storage to force a retry.

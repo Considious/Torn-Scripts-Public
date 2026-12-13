@@ -123,3 +123,76 @@ test('disabled tests and unknown mutations never dispatch',async()=>{
  ctx.save('config',{expiry:600000000,value:{enabled:true,capacity:true}});
  await step();assert.equal(values.size,0);
 });
+
+function nextPage(previous){
+ const page=fixture();
+ for(const [k,v] of previous.browser)page.browser.set(k,v);
+ for(const [k,v] of previous.values)page.values.set(k,v);
+ return page;
+}
+function cleanupFixture(){
+ const f=fixture();
+ f.values.set('lab1.0','first');f.values.set('lab1.1','second');
+ f.ctx.save('journal',{owner:crypto.randomUUID(),ack:true,keys:[...f.values.keys()],uncertain:false});
+ return f;
+}
+for(const pause of ['delete','set'])test('resume after a settled '+pause+' across navigation',async()=>{
+ const f=cleanupFixture(),original=f.native[pause];
+ f.native[pause]=async(...args)=>{
+  await original(...args);
+  f.listeners.pagehide({});
+ };
+ await f.step();
+ assert.equal(f.ctx.read('journal').uncertain,false);
+ const next=nextPage(f),calls=[];
+ for(const method of ['delete','set']){
+  const fn=next.native[method];
+  next.native[method]=async(...args)=>{calls.push(args[0]);return fn(...args);};
+ }
+ await next.step();
+ assert.deepEqual(calls,pause==='delete'?['lab1.1','lab1.59','lab1.59']:['lab1.59']);
+ assert.equal(next.values.size,0);
+ assert.equal(next.ctx.read('journal'),undefined);
+});
+for(const reject of [false,true])test('timed-out cleanup stays fenced until late '+(reject?'rejection':'success'),async()=>{
+ const f=cleanupFixture(),first=f.native.delete;
+ let finish;
+ f.native.delete=k=>new Promise((resolve,fail)=>{finish=()=>reject?fail(Error('rejected')):resolve(first(k));});
+ const running=f.step();
+ await new Promise(setImmediate);
+ for(const [fn,ms] of f.timers)if(ms===15000)fn();
+ await running;
+ assert.equal(f.ctx.read('journal').uncertain,true);
+ const next=nextPage(f);await next.step();
+ assert.equal(next.values.size,2);
+ await f.step();assert.equal(f.values.size,2);
+ f.native.delete=first;finish();await new Promise(setImmediate);
+ await f.step(1000000);
+ assert.equal(f.values.size,0);
+ assert.equal(f.ctx.read('journal'),undefined);
+});
+test('legacy cleanup with unknown outcome never triggers a write',async()=>{
+ const f=cleanupFixture();
+ f.ctx.save('journal',{owner:crypto.randomUUID(),uncertain:true});
+ await f.step(86400000);
+ assert.equal(f.values.size,2);
+ assert.equal(f.ctx.read('journal').uncertain,true);
+});
+test('repeated pages do not trigger urgent uploads for one blocked journal',async()=>{
+ const first=cleanupFixture();
+ first.ctx.save('journal',{owner:crypto.randomUUID(),uncertain:true});
+ await first.step();await first.step();
+ assert.equal(first.sent.filter(s=>s.catalog).length,1);
+ const second=nextPage(first);
+ await second.step(90000);
+ assert.equal(second.sent.length,0);
+ assert.equal(second.values.size,2);
+});
+test('cleanup rejection retries are bounded and preserve outstanding keys',async()=>{
+ const f=cleanupFixture();let attempts=0;
+ f.native.delete=async()=>{attempts++;throw Error('rejected');};
+ for(let i=0;i<5;i++)await f.step(1000000);
+ assert.equal(attempts,3);
+ assert.equal(f.ctx.read('journal').halted,true);
+ assert.equal(f.values.size,2);
+});

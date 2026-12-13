@@ -18,3 +18,7 @@ SLINK receives random installation, session, document and batch IDs, coarse plat
 The script keeps a small browser-side queue independent of native storage. It removes acknowledged reports and cleans up settled large test values after acknowledgment. Local installation and safety markers remain. Browser data loss can reset the installation ID and one-time markers. Never clear it to retry a stalled write.
 
 [Testing method and limitations](METHODOLOGY.md)
+
+### Updating to 1.0.1
+
+Update your existing Test Lab script in Torn PDA. New cleanups can resume after page changes between completed operations. If version 1.0.0 already lost the record of an unfinished cleanup, the update leaves testing paused on that installation. Diagnostic reporting continues.
